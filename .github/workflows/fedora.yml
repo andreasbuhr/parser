@@ -2,7 +2,7 @@ name: Fedora
 
 on:
     push:
-      branches: [ master, develop ]
+      branches: [ master, develop, pass_iterators_by_constref_benchmark ]
     pull_request:
       branches: [ master, develop ]
 

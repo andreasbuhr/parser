@@ -1,0 +1,133 @@
+name: JSON benchmark
+
+on:
+  push:
+    branches: [ pass_iterators_by_constref_benchmark ]
+  workflow_dispatch:
+
+env:
+  # The commit of develop that this branch is compared against.
+  BASELINE_REF: 0509afd4786716d3c6901b035400ffe72e5f5a45
+  # The JSON test files are the ones from
+  # https://github.com/miloyip/nativejson-benchmark
+  JSON_FILES_URL: https://raw.githubusercontent.com/miloyip/nativejson-benchmark/478d5727c2a4048e835a29c65adecc7d795360d5/data
+
+jobs:
+  benchmark:
+    name: ${{ matrix.compiler }} ${{ matrix.build_type }} C++${{ matrix.cxx_std }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [msvc, clang]
+        build_type: [Debug, Release]
+        cxx_std: [17, 20]
+        include:
+          - compiler: msvc
+            os: windows-2022
+          - compiler: clang
+            os: ubuntu-24.04
+          # Debug builds are slow, so they parse each input fewer times.
+          - build_type: Debug
+            rounds: 5
+            min_iters: 1
+            min_time: 1
+          - build_type: Release
+            rounds: 3
+            min_iters: 5
+            min_time: 2
+
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The baseline commit is needed, too.
+          fetch-depth: 0
+
+      - name: Check out the baseline headers
+        run: git worktree add --detach baseline $BASELINE_REF
+
+      - name: Download the JSON test files
+        run: |
+          mkdir json
+          for f in canada.json citm_catalog.json twitter.json; do
+            curl -sSfL --retry 3 -o json/$f $JSON_FILES_URL/$f
+          done
+          ls -l json
+
+      - name: System information
+        run: |
+          {
+            echo "runner image: $ImageOS $ImageVersion"
+            if [ "$RUNNER_OS" = "Windows" ]; then
+              powershell -NoProfile -Command "(Get-CimInstance Win32_Processor).Name"
+              powershell -NoProfile -Command "'logical processors: ' + (Get-CimInstance Win32_Processor).NumberOfLogicalProcessors"
+            else
+              grep -m1 'model name' /proc/cpuinfo
+              echo "logical processors: $(nproc)"
+              clang++ --version | head -1
+            fi
+          } | tee system.txt
+
+      - name: Configure
+        run: |
+          if [ "${{ matrix.compiler }}" = "clang" ]; then
+            export CXX=clang++
+          fi
+          # A path that both bash and CMake understand, on all platforms.
+          root=$(pwd -W 2>/dev/null || pwd)
+          cmake -S benchmark -B build-baseline \
+              -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+              -DCXX_STD=${{ matrix.cxx_std }} \
+              -DBOOST_PARSER_INCLUDE_DIR=$root/baseline/include | tee -a system.txt
+          cmake -S benchmark -B build-const-ref \
+              -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+              -DCXX_STD=${{ matrix.cxx_std }} \
+              -DBOOST_PARSER_INCLUDE_DIR=$root/include
+
+      - name: Build
+        run: |
+          cmake --build build-baseline --config ${{ matrix.build_type }}
+          cmake --build build-const-ref --config ${{ matrix.build_type }}
+
+      - name: Run
+        run: |
+          # The two builds take turns, so that a change in the speed of the
+          # machine over time does not favor one of them.
+          for round in $(seq ${{ matrix.rounds }}); do
+            for variant in baseline const-ref; do
+              exe=build-$variant/json_benchmark
+              if [ -f build-$variant/${{ matrix.build_type }}/json_benchmark.exe ]; then
+                exe=build-$variant/${{ matrix.build_type }}/json_benchmark.exe
+              fi
+              $exe --label $variant \
+                  --min-iters ${{ matrix.min_iters }} \
+                  --min-time ${{ matrix.min_time }} \
+                  json/canada.json json/citm_catalog.json json/twitter.json | tee -a results.csv
+            done
+          done
+
+      - name: Compare
+        run: |
+          python=$(command -v python || command -v python3)
+          {
+            echo "### ${{ matrix.compiler }} ${{ matrix.build_type }} C++${{ matrix.cxx_std }}"
+            echo
+            $python benchmark/compare.py baseline const-ref results.csv
+          } | tee summary.md
+          cat summary.md >> $GITHUB_STEP_SUMMARY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark-${{ matrix.compiler }}-${{ matrix.build_type }}-cxx${{ matrix.cxx_std }}
+          path: |
+            results.csv
+            summary.md
+            system.txt
